@@ -11,3 +11,9 @@ threads-required = "num-test-threads"
 
 [profile.ci-adcs.junit]
 path = "junit.xml"
+
+[profile.ci-lang.junit]
+path = "junit.xml"
+
+[profile.ci-lang-fsw.junit]
+path = "junit.xml"

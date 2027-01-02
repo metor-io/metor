@@ -269,10 +269,19 @@ impl<T: Payload + ?Sized, W: InputWake> Input<T, W> {
     ///
     /// Producers are read one at a time, in the order they were bound.
     pub fn drain(&mut self) -> impl Iterator<Item = Result<T::Read<'_>, RecvError>> + '_ {
-        self.views.iter_mut().flat_map(|view| {
-            view.drain().map(|record| {
-                let bytes = record.map_err(RecvError::Ring)?;
-                T::decode(bytes).map_err(RecvError::Decode)
+        self.drain_each().map(|(_, record)| record)
+    }
+
+    /// Reads as [`drain`](Self::drain) does, and gives the index of the
+    /// producer that each record is from.
+    pub(crate) fn drain_each(
+        &mut self,
+    ) -> impl Iterator<Item = (usize, Result<T::Read<'_>, RecvError>)> + '_ {
+        self.views.iter_mut().enumerate().flat_map(|(index, view)| {
+            view.drain().map(move |record| {
+                let record = record.map_err(RecvError::Ring);
+                let record = record.and_then(|bytes| T::decode(bytes).map_err(RecvError::Decode));
+                (index, record)
             })
         })
     }

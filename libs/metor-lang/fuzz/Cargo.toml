@@ -1,0 +1,42 @@
+[package]
+name = "metor-lang-fuzz"
+license = "MIT OR Apache-2.0"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Fuzz targets for metor-lang and the host that opens its packs"
+
+# It needs libFuzzer, so it is outside the root workspace. `scripts/fuzz.sh`
+# builds and runs it.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+metor-fsw-3 = { path = "../../metor-fsw-3", default-features = false, features = ["lang"] }
+metor-lang = { path = "..", features = ["verify"] }
+serde_json = "1"
+wasmparser = "0.256"
+
+[[bin]]
+name = "compiler"
+path = "fuzz_targets/compiler.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "library"
+path = "fuzz_targets/library.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false

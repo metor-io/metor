@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use notify_debouncer_mini::notify::RecursiveMode;
 use notify_debouncer_mini::{DebounceEventResult, new_debouncer};
 
+use super::cargo::{ExternLibrary, PackConfig};
 use super::run::{Run, RunError, dev_packs, dir_of, interrupted, target_file, watch_signals};
 use super::ui::Ui;
 use super::ui::event::{Event, LogLine, Source};
@@ -69,15 +70,44 @@ fn warn(ui: &Ui, message: &str) {
 }
 
 /// The directories to watch for `target`, each recursively: its own, and
-/// each local crate its dev packs build from. A root under another is
-/// left out. Roots are canonical, as the OS reports changed paths.
+/// each local crate or external source its dev packs build from. A root under
+/// another is left out. Roots are canonical, as the OS reports changed paths.
 pub fn watch_roots(target: &Path) -> Vec<PathBuf> {
     let dir = dir_of(target);
     let packs = dev_packs(dir);
-    let crates = packs.iter().flat_map(|pack| local_crates(pack));
+    let mut extra = Vec::new();
+    for pack in &packs {
+        match PackConfig::read(pack) {
+            Ok(config) if config.source.is_some() => {
+                // Pure Python packs do not invoke `cargo metadata` on their
+                // own directory (which could otherwise pull in an enclosing
+                // Rust workspace). Watch their Python source dir, any extern
+                // `.wasm` parent dirs, and any extern Rust crates.
+                if let Some(source) = config.source {
+                    extra.push(source);
+                }
+                for library in config.libraries.into_values() {
+                    match library {
+                        ExternLibrary::Crate { dir } => {
+                            extra.extend(local_crates(&dir));
+                            extra.push(dir);
+                        }
+                        ExternLibrary::Module(path) => {
+                            if let Some(parent) = path.parent() {
+                                extra.push(parent.to_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                extra.extend(local_crates(pack));
+            }
+        }
+    }
     let mut roots: Vec<PathBuf> = core::iter::once(dir.to_path_buf())
-        .chain(packs.iter().cloned())
-        .chain(crates)
+        .chain(packs)
+        .chain(extra)
         .map(|root| root.canonicalize().unwrap_or(root))
         .collect();
     roots.sort();
@@ -142,9 +172,11 @@ pub fn relevant(path: &Path, roots: &[PathBuf]) -> bool {
         }
         _ => false,
     });
-    let source = path
-        .extension()
-        .is_some_and(|ext| ["py", "rs", "toml", "json"].iter().any(|kind| ext == *kind));
+    let source = path.extension().is_some_and(|ext| {
+        ["py", "rs", "toml", "json", "wasm"]
+            .iter()
+            .any(|kind| ext == *kind)
+    });
     !ignored && source
 }
 
@@ -276,6 +308,29 @@ mod tests {
             !roots.iter().any(|r| r != &metor && r.starts_with(&metor)),
             "nested roots are left out"
         );
+    }
+
+    #[test]
+    fn test_watch_roots_cover_library_crates() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().canonicalize().expect("it exists");
+        for sub in ["app", "lib/src"] {
+            std::fs::create_dir_all(root.join(sub)).expect("creates");
+        }
+        let write = |path: &str, text: &str| std::fs::write(root.join(path), text).expect("writes");
+        write(
+            "app/pyproject.toml",
+            "[project]\nname = \"p\"\n[tool.metor.pack]\nsource = \"src\"\n\
+             [tool.metor.pack.libraries]\nmine = { crate = \"../lib\" }\n\
+             [tool.uv.sources]\np = { path = \".\" }\n",
+        );
+        write(
+            "lib/Cargo.toml",
+            "[package]\nname = \"mine\"\nedition = \"2024\"\n[workspace]\n",
+        );
+        write("lib/src/lib.rs", "");
+        let roots = watch_roots(&root.join("app/target.py"));
+        assert_eq!(roots, [root.join("app"), root.join("lib")]);
     }
 
     #[test]

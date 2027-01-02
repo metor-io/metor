@@ -39,6 +39,11 @@ members = [
     "libs/metor-panel",
     "libs/metor-gpui",
     "libs/metor-expr",
+    "libs/metor-lang",
+    "libs/metor-lang-example",
+    "libs/metor-lang-next",
+    "libs/metor-lang-std",
+    "libs/metor-lang-std-static",
     "examples/adcs-fsw3",
     "examples/adcs-fsw3/contracts",
     "examples/adcs-fsw3/systems/adcs",
@@ -124,6 +129,7 @@ dirs = "5"
 metor-component-macros.path = "libs/metor-component/macros"
 metor-component.path = "libs/metor-component"
 metor-adcs.path = "libs/metor-adcs"
+metor-lang-std.path = "libs/metor-lang-std"
 nox.path = "libs/nox"
 nox.default-features = false
 # gpui comes from our fork of zed-industries/gpui (metor-io/gpui, branch metor/main: upstream

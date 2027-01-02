@@ -9,7 +9,7 @@ use core::{
     ops::{Add, AddAssign, Div, DivAssign, Index, IndexMut, Mul, MulAssign, Neg, Sub, SubAssign},
 };
 use faer::{
-    Accum, MatMut, MatRef, Par,
+    MatMut, Par,
     linalg::{
         cholesky::llt::factor::{LltRegularization, cholesky_in_place, cholesky_in_place_scratch},
         lu::partial_pivoting::{factor::lu_in_place_scratch, inverse::inverse_scratch},
@@ -20,9 +20,9 @@ use smallvec::SmallVec;
 
 use crate::{
     ArrayShape, BroadcastDim, BroadcastedDim, Const, ConstDim, Dim, DimGet, DimRow, DotDim,
-    DottedOutput, Dyn, Elem, Error, Field, MappableDim, NonScalarDim, NonTupleDim, Primitive,
-    RealField, RowDim, ScalarDim, ShapeConstraint, SquareDim, TransposeDim, TransposedDim,
-    utils::calculate_strides,
+    DotElem, DottedOutput, Dyn, Elem, Error, Field, MappableDim, NonScalarDim, NonTupleDim,
+    Primitive, RealField, RowDim, ScalarDim, ShapeConstraint, SquareDim, TransposeDim,
+    TransposedDim, utils::calculate_strides,
 };
 
 pub mod dynamic;
@@ -845,26 +845,8 @@ impl<T: Elem, D: Dim, S: StorageMut<T, D>> Array<T, D, S> {
         if self.as_slice().len() != expected {
             return Err(Error::NonSquareMatrix);
         }
-        if !self.as_slice().iter().all(|x| x.is_finite()) {
-            return Err(Error::NonFinite);
-        }
-        if n == 0 {
-            return Ok(());
-        }
-        let mut lu = self.to_owned();
         let mut inv = self.to_owned();
-        let mut perm = D::ipiv(shape);
-        let mut perm_inv = D::ipiv(shape);
-        lu_inverse_faer(
-            lu.as_mut_slice(),
-            inv.as_mut_slice(),
-            perm.as_mut(),
-            perm_inv.as_mut(),
-            n,
-        )?;
-        if !inv.as_slice().iter().all(|x| x.is_finite()) {
-            return Err(Error::SingularMatrix);
-        }
+        lu_inverse(inv.as_mut_slice(), self.as_slice(), n)?;
         self.as_mut_slice().copy_from_slice(inv.as_slice());
         Ok(())
     }
@@ -1048,7 +1030,8 @@ impl<T: Elem, D2: Dim> Array<T, D2> {
 
 // --- Dot product ---
 
-impl<T: RealField, D1: Dim, S1: Storage<T, D1>> Array<T, D1, S1> {
+impl<T: DotElem, D1: Dim, S1: Storage<T, D1>> Array<T, D1, S1> {
+    /// The matrix product, or the dot product of two vectors. Integers wrap.
     #[inline]
     pub fn dot<D2: Dim, S2: Storage<T, D2>>(
         &self,
@@ -1492,7 +1475,7 @@ macro_rules! array {
 
 // --- Matrix multiplication helpers (used by DotDim) ---
 
-pub(crate) fn matmul_2d<T: RealField, DOut: Dim>(
+pub(crate) fn matmul_2d<T: DotElem, DOut: Dim>(
     left_buf: &[T],
     dim_left: &[usize],
     right_buf: &[T],
@@ -1503,23 +1486,31 @@ pub(crate) fn matmul_2d<T: RealField, DOut: Dim>(
         1 => (1, dim_left[0]),
         _ => unreachable!("dot is only valid for args of rank 1 or 2"),
     };
-    let left = MatRef::from_row_major_slice(left_buf, row_left, col_left);
-
     let row_right = dim_right.first().copied().unwrap_or(1);
     let col_right = dim_right.get(1).copied().unwrap_or(1);
-    let right = MatRef::from_row_major_slice(right_buf, row_right, col_right);
 
     let (dims, rank) = matmul_dims(dim_left, dim_right).expect("incompatible matmul dims");
     let dims = &dims[..rank];
     let mut out = Array::<T, DOut>::zeroed(dims);
     let out_rows = dims.first().copied().unwrap_or(1);
     let out_cols = dims.get(1).copied().unwrap_or(1);
-    let out_mat = MatMut::from_row_major_slice_mut(out.as_mut_slice(), out_rows, out_cols);
-    faer::linalg::matmul::matmul(out_mat, Accum::Replace, left, right, T::ONE, Par::Seq);
+    // `matmul_dims` checked the rest.
+    debug_assert_eq!(
+        [row_left, col_left, col_right],
+        [out_rows, row_right, out_cols]
+    );
+    T::matmul(
+        out.as_mut_slice(),
+        left_buf,
+        right_buf,
+        row_left,
+        col_left,
+        col_right,
+    );
     out
 }
 
-pub(crate) fn matmul_dyn<T: RealField>(
+pub(crate) fn matmul_dyn<T: DotElem>(
     left_buf: &[T],
     dim_left: &[usize],
     right_buf: &[T],
@@ -1734,6 +1725,49 @@ where
         // SAFETY: `StrideIteratorMut` terminates when indices wrap past axis 0, so each
         // distinct index tuple is visited at most once and never yields aliasing `&mut T`.
         unsafe { self.buf.get_mut(i).map(|p| &mut *(p as *mut T)) }
+    }
+}
+
+/// Writes the inverse of an `n x n` matrix to `out`, with both stored row by row. This
+/// is what `Array::try_inverse` does for any `n` above 3.
+///
+/// What it works with is on the stack, up to 21x21 for `f64`. Beyond that faer needs more
+/// than 4 KiB, which is on the heap.
+///
+/// # Errors
+///
+/// If `from` has something that is not finite, or has no inverse. `out` can have
+/// anything in it then.
+///
+/// # Panics
+///
+/// If the length of a slice is not `n * n`.
+pub fn lu_inverse<T: RealField>(out: &mut [T], from: &[T], n: usize) -> Result<(), Error> {
+    let len = n.checked_mul(n).ok_or(Error::SizeOverflow)?;
+    assert!(
+        out.len() == len && from.len() == len,
+        "the slices do not match their shapes"
+    );
+    if !from.iter().all(|x| x.is_finite()) {
+        return Err(Error::NonFinite);
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    inplace_it::inplace_or_alloc_array(len, |lu: inplace_it::UninitializedSliceMemoryGuard<T>| {
+        let mut lu = lu.slice(..len).init(|i| from[i]);
+        inplace_it::inplace_or_alloc_array(
+            2 * n,
+            |perms: inplace_it::UninitializedSliceMemoryGuard<u32>| {
+                let mut perms = perms.slice(..2 * n).init(|_| 0);
+                let (perm, perm_inv) = perms.split_at_mut(n);
+                lu_inverse_faer(&mut lu, out, perm, perm_inv, n)
+            },
+        )
+    })?;
+    match out.iter().all(|x| x.is_finite()) {
+        true => Ok(()),
+        false => Err(Error::SingularMatrix),
     }
 }
 

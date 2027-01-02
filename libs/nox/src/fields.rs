@@ -1,6 +1,8 @@
 //! Element and numeric field traits for array math.
 use core::ops::{Add, Div, Mul, Neg, Sub};
 
+use faer::{Accum, MatMut, MatRef, Par, linalg::matmul::matmul};
+
 pub trait Elem: Copy + Default + 'static {}
 
 impl<T> Elem for T where T: Copy + Default + 'static {}
@@ -29,9 +31,98 @@ pub trait Field:
     const SIX: Self;
 }
 
+/// Numbers that vectors and matrices can multiply. Floats go through `faer`, which has no
+/// integers. Integers use a plain loop, and wrap when the result does not fit.
+pub trait DotElem: Field {
+    /// The products of each pair of elements, added in order.
+    fn dot(left: &[Self], right: &[Self]) -> Self;
+
+    /// Writes `left * right` to `out`, where `left` is `rows x inner` and `right` is
+    /// `inner x cols`. All are stored row by row.
+    ///
+    /// # Panics
+    ///
+    /// If the length of a slice does not match its shape.
+    fn matmul(
+        out: &mut [Self],
+        left: &[Self],
+        right: &[Self],
+        rows: usize,
+        inner: usize,
+        cols: usize,
+    );
+}
+
+macro_rules! impl_dot_float {
+    ($($t:ty),*) => {$(
+        impl DotElem for $t {
+            #[inline]
+            fn dot(left: &[Self], right: &[Self]) -> Self {
+                left.iter().zip(right).fold(0.0, |sum, (a, b)| sum + a * b)
+            }
+
+            #[inline]
+            fn matmul(
+                out: &mut [Self],
+                left: &[Self],
+                right: &[Self],
+                rows: usize,
+                inner: usize,
+                cols: usize,
+            ) {
+                let out = MatMut::from_row_major_slice_mut(out, rows, cols);
+                let left = MatRef::from_row_major_slice(left, rows, inner);
+                let right = MatRef::from_row_major_slice(right, inner, cols);
+                matmul(out, Accum::Replace, left, right, 1.0, Par::Seq);
+            }
+        }
+    )*};
+}
+
+macro_rules! impl_dot_integer {
+    ($($t:ty),*) => {$(
+        impl DotElem for $t {
+            #[inline]
+            fn dot(left: &[Self], right: &[Self]) -> Self {
+                let pairs = left.iter().zip(right);
+                pairs.fold(0, |sum, (a, b)| sum.wrapping_add(a.wrapping_mul(*b)))
+            }
+
+            fn matmul(
+                out: &mut [Self],
+                left: &[Self],
+                right: &[Self],
+                rows: usize,
+                inner: usize,
+                cols: usize,
+            ) {
+                let sizes = [(out.len(), rows, cols), (left.len(), rows, inner), (right.len(), inner, cols)];
+                assert!(
+                    sizes.iter().all(|(len, a, b)| a.checked_mul(*b) == Some(*len)),
+                    "the slices do not match their shapes"
+                );
+                out.fill(0);
+                // Going along the rows of `right` keeps the inner loop contiguous.
+                for i in 0..rows {
+                    let out = &mut out[i * cols..][..cols];
+                    for k in 0..inner {
+                        let a = left[i * inner + k];
+                        for (out, b) in out.iter_mut().zip(&right[k * cols..][..cols]) {
+                            *out = out.wrapping_add(a.wrapping_mul(*b));
+                        }
+                    }
+                }
+            }
+        }
+    )*};
+}
+
+impl_dot_float!(f32, f64);
+impl_dot_integer!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
 /// Floating-point numeric types supporting transcendental math and `faer` decompositions.
 pub trait RealField:
-    Field + PartialOrd + Neg<Output = Self> + faer::traits::ComplexField<Real = Self>
+    DotElem + PartialOrd + Neg<Output = Self> + faer::traits::ComplexField<Real = Self>
 {
     const NEG_ONE: Self;
     const EPSILON: Self;
@@ -174,9 +265,13 @@ macro_rules! impl_field {
 impl_field!(f32, 0.0, 1.0, 2.0, 6.0);
 impl_field!(f64, 0.0, 1.0, 2.0, 6.0);
 
+impl_field!(i8, 0, 1, 2, 6);
 impl_field!(i16, 0, 1, 2, 6);
 impl_field!(i32, 0, 1, 2, 6);
 impl_field!(i64, 0, 1, 2, 6);
+impl_field!(isize, 0, 1, 2, 6);
+impl_field!(u8, 0, 1, 2, 6);
 impl_field!(u16, 0, 1, 2, 6);
 impl_field!(u32, 0, 1, 2, 6);
 impl_field!(u64, 0, 1, 2, 6);
+impl_field!(usize, 0, 1, 2, 6);

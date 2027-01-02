@@ -1,0 +1,107 @@
+//! Loads machine code into this process.
+
+use inkwell::OptimizationLevel;
+use inkwell::context::Context;
+use inkwell::execution_engine::ExecutionEngine;
+use inkwell::targets::{CodeModel, RelocMode};
+use salsa::Database;
+
+use super::{Machine, NativeError, Result, build, externs, llvm, optimize};
+use crate::describe::describe;
+use crate::host::Entry;
+use crate::manifest::Manifest;
+use metor_lang_std::Trap;
+
+/// Machine code that is loaded into this process.
+#[derive(Debug)]
+pub struct Jit {
+    /// This uses `_context`, so it is dropped first.
+    engine: ExecutionEngine<'static>,
+    _context: OwnedContext,
+    pub manifest: Manifest,
+}
+
+impl Jit {
+    /// The address of an export, which is a C function, for as long as this lives.
+    #[must_use]
+    pub fn address(&self, name: &str) -> Option<usize> {
+        self.engine.get_function_address(name).ok()
+    }
+
+    /// Calls the export `name`, for a host that only learns now what it takes.
+    ///
+    /// # Errors
+    ///
+    /// Says why it stopped, if it did.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such export.
+    ///
+    /// # Safety
+    ///
+    /// `args` has the address of each argument, in order, which for a scalar is where that
+    /// is. `out` has room for the result, if there is one. All are what the manifest says,
+    /// and `context` was made on this thread, by a function that still runs.
+    pub unsafe fn call(
+        &self,
+        name: &str,
+        context: &metor_lang_std::Context,
+        out: *mut u8,
+        args: &[*const u8],
+    ) -> std::result::Result<(), Trap> {
+        type Call =
+            unsafe extern "C" fn(&metor_lang_std::Context, *mut u8, *const *const u8) -> i32;
+        let address = self.address(&format!("{name}_call"));
+        let address = address.expect("there is such an export");
+        let address = std::ptr::with_exposed_provenance::<()>(address);
+        // SAFETY: each `_call` has this type, and the caller promises the rest.
+        let status = unsafe {
+            let function = std::mem::transmute::<*const (), Call>(address);
+            function(context, out, args.as_ptr())
+        };
+        Trap::check(status)
+    }
+}
+
+/// A context that what has a `'static` borrow of it is kept beside.
+#[derive(Debug)]
+struct OwnedContext(*mut Context);
+
+impl Drop for OwnedContext {
+    fn drop(&mut self) {
+        // SAFETY: `Box::into_raw` made it, and whatever used it is gone.
+        drop(unsafe { Box::from_raw(self.0) });
+    }
+}
+
+pub(crate) fn jit(
+    db: &dyn Database,
+    entries: &[Entry<'_>],
+    with_optimizing: bool,
+    find: &dyn Fn(&str) -> Option<usize>,
+) -> Result<Jit> {
+    let level = match with_optimizing {
+        true => OptimizationLevel::Default,
+        false => OptimizationLevel::None,
+    };
+    let target = Machine::host().target(level, RelocMode::Default, CodeModel::JITDefault)?;
+    let owned = OwnedContext(Box::into_raw(Box::new(Context::create())));
+    // SAFETY: nothing that has this borrow lives longer than `owned`. Here, all of it is
+    // declared after that, and in a `Jit` it is dropped first.
+    let context: &'static Context = unsafe { &*owned.0 };
+    let module = build(db, context, entries, &target, true)?;
+    if with_optimizing {
+        optimize(&module, &target)?;
+    }
+    let engine = module.create_jit_execution_engine(level).map_err(llvm)?;
+    for (name, function) in externs(&module) {
+        let address = find(&name).ok_or(NativeError::Missing(name))?;
+        engine.add_global_mapping(&function, address);
+    }
+    Ok(Jit {
+        engine,
+        _context: owned,
+        manifest: describe(db, entries),
+    })
+}

@@ -118,6 +118,33 @@ fn test_sequence_steps_allocate_nothing() {
     assert_eq!(panicked(&coordinator).len(), 0);
 }
 
+/// Runs a Python system that latches an input and publishes a frame.
+#[cfg(feature = "lang")]
+#[test]
+fn test_python_steps_allocate_nothing() {
+    let pack = common::open_module(common::lang_module(), Default::default());
+    let mut table = SystemTable::new();
+    table
+        .register("source", common::source(), common::Source::default)
+        .expect("valid records");
+    table
+        .register_pack("lang", Arc::new(pack.expect("the fixture opens")))
+        .expect("valid records");
+    let config = CoordinatorConfig {
+        systems: vec![
+            SystemConfig::new("source", "source"),
+            SystemConfig {
+                inputs: vec![InputConfig::new("imu", "source", "imu")],
+                ..SystemConfig::new("middle", "lang.scale")
+            },
+        ],
+        ..Default::default()
+    };
+    let mut coordinator = config.build(&table).expect("the config builds");
+    assert_eq!(allocations(|| run(&mut coordinator, 64)), 0);
+    assert_eq!(panicked(&coordinator).len(), 0);
+}
+
 #[test]
 fn test_counter_counts() {
     let counted = allocations(|| drop(std::hint::black_box(Vec::<u8>::with_capacity(1))));

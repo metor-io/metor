@@ -249,7 +249,7 @@ pub use link::{LinkParams, LinkStatus};
 pub use log::{Log, LogLayer};
 pub use metor_fsw_3_macros::{Fields, Frame, Record, SystemParams, sequence, system};
 pub use metor_fsw_3_ring::{ReadError, WriteError};
-pub use pack::def::{PackDef, PackSystemDef};
+pub use pack::def::{PackDef, PackStateDef, PackSystemDef};
 pub use pack::{ABI_VERSION, Status};
 pub use port::{
     DynInputs, DynOutputs, Input, InputWake, Output, RecvError, Sample, SendError, ring_capacity,

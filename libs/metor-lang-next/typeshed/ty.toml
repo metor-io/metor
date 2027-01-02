@@ -1,0 +1,20 @@
+# What an editor needs to check metor-lang modules with ty.
+
+[environment]
+python-version = "3.14"
+typeshed = "."
+
+[rules]
+# `T: A & B`
+experimental-syntax = "ignore"
+# A method that has `self: mut[Self]` cannot have another `Self`, to ty.
+invalid-type-form = "ignore"
+# ty takes `Mode(n)` to be a `Mode`, which can also be `None` here.
+redundant-condition = "ignore"
+# Here each `@overload` has a body, and nothing else follows them.
+missing-overload-implementation = "ignore"
+useless-overload-body = "ignore"
+# An `@extern` has a `...` for its body. The compiler finds other functions that do.
+invalid-implicit-return-in-function-with-stub-body = "ignore"
+# `rejected.py` relies on this.
+unused-ignore-comment = "error"

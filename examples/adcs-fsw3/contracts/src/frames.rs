@@ -1,7 +1,7 @@
 //! The frames the systems exchange.
 
 use metor_fsw_3::Timestamp;
-use nox::Matrix6;
+use nox::{Matrix6, Vector};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -20,7 +20,7 @@ pub struct Sensors {
     /// Coarse sun sensor readings, one head per face in the order
     /// `[+X, +Y, +Z, −X, −Y, −Z]`. A lit head reads the cosine of its sun angle,
     /// clamped at zero, and a dark head reads its noise floor.
-    pub css: [f64; 6],
+    pub css: Vector<f64, 6>,
     /// Measured magnetic field (T).
     pub mag_b: V3,
 }
@@ -32,7 +32,7 @@ pub struct Sensors {
 pub struct SunSensors {
     #[frame(timestamp)]
     pub timestamp: Timestamp,
-    pub css: [f64; 6],
+    pub css: Vector<f64, 6>,
 }
 
 /// The magnetometer alone.

@@ -10,8 +10,8 @@ use metor_fsw_3_ring::PAYLOAD_ALIGNMENT;
 use super::DEFAULT_SETUP_FUEL;
 use crate::dl::PackError;
 use wasmi::{
-    CompilationMode, Config, Engine, ExternType, Linker, Memory, MemoryType, Store, StoreLimits,
-    StoreLimitsBuilder, TrapCode, TypedFunc, WasmParams, WasmResults,
+    CompilationMode, Config, Engine, ExternType, Func, Linker, Memory, MemoryType, Store,
+    StoreLimits, StoreLimitsBuilder, TrapCode, TypedFunc, Val, WasmParams, WasmResults,
 };
 
 /// The arguments `metor_fsw_create` takes: guest addresses.
@@ -60,6 +60,8 @@ pub enum WasmError {
     Alloc(u32),
     #[error("{0} bytes do not fit the guest")]
     TooLarge(usize),
+    #[error("the module's manifest is wrong: {0}")]
+    Manifest(String),
 }
 
 /// Why a guest call stopped before returning.
@@ -125,6 +127,12 @@ impl Module {
         Ok(Module(wasmi::Module::new(&engine, bytes)?))
     }
 
+    pub(super) fn custom_section(&self, name: &str) -> Option<&[u8]> {
+        let mut sections = self.0.custom_sections();
+        let section = sections.find(|section| section.name() == name);
+        section.map(|section| section.data())
+    }
+
     /// Returns the type of the memory the module imports as `env.memory`.
     fn memory_import(&self) -> Result<MemoryType, WasmError> {
         let import = self
@@ -175,14 +183,24 @@ pub struct Guest {
     backing: GuestMemory,
 }
 
+/// An instantiated WASM module whose `store` is declared before `backing` so
+/// that dropping it on any early-return error path always tears down the store
+/// while linear memory is still allocated.
+pub(super) struct Instantiated {
+    pub(super) store: Store<StoreLimits>,
+    pub(super) memory: Memory,
+    pub(super) instance: wasmi::Instance,
+    pub(super) backing: GuestMemory,
+}
+
 impl Guest {
     /// Instantiates `module` in a new memory of at most `ceiling` bytes,
     /// without resolving exports yet.
-    fn instantiate(
+    pub(super) fn instantiate(
         module: &Module,
         ceiling: usize,
         fuel: u64,
-    ) -> Result<(Store<StoreLimits>, Memory, wasmi::Instance, GuestMemory), WasmError> {
+    ) -> Result<Instantiated, WasmError> {
         let backing = GuestMemory::new(ceiling)?;
         let ty = backing.bound(module.memory_import()?)?;
         // A store holds one instance, one table, and the host's memory. That
@@ -197,9 +215,9 @@ impl Guest {
         let mut store = Store::new(module.0.engine(), limits);
         store.limiter(|limits| limits);
         store.set_fuel(fuel)?;
-        // SAFETY: the store is the only user of these bytes from here. It is
-        // declared after `backing` here and before it in `Guest`, so it drops
-        // first either way.
+        // SAFETY: `store` is the sole user of these bytes from here on. It is
+        // declared after `backing` locally (so it drops first on `?` below)
+        // and before `backing` in `Instantiated` and `Guest`.
         let bytes = unsafe { backing.bytes() };
         let memory = Memory::new_static(&mut store, ty, bytes)?;
         let mut linker = Linker::new(module.0.engine());
@@ -207,7 +225,12 @@ impl Guest {
             .define("env", "memory", memory)
             .map_err(wasmi::Error::from)?;
         let instance = linker.instantiate_and_start(&mut store, &module.0)?;
-        Ok((store, memory, instance, backing))
+        Ok(Instantiated {
+            store,
+            memory,
+            instance,
+            backing,
+        })
     }
 
     /// Instantiates `module`, checks `metor_fsw_abi_version` before resolving
@@ -217,16 +240,17 @@ impl Guest {
         ceiling: usize,
         fuel: u64,
     ) -> Result<Guest, crate::dl::PackError> {
-        let (mut store, memory, instance, backing) = Self::instantiate(module, ceiling, fuel)?;
-        let abi_fn: TypedFunc<(), u32> = typed(&instance, &store, "metor_fsw_abi_version")?;
-        let found = call(&mut store, abi_fn, (), fuel)?;
+        let mut inst = Self::instantiate(module, ceiling, fuel)?;
+        let abi_fn: TypedFunc<(), u32> =
+            typed(&inst.instance, &inst.store, "metor_fsw_abi_version")?;
+        let found = call(&mut inst.store, abi_fn, (), fuel)?;
         crate::dl::PackError::check_abi(found)?;
-        let exports = Exports::resolve(&instance, &store)?;
+        let exports = Exports::resolve(&inst.instance, &inst.store)?;
         Ok(Guest {
-            store,
-            memory,
+            store: inst.store,
+            memory: inst.memory,
             exports,
-            backing,
+            backing: inst.backing,
         })
     }
 
@@ -235,13 +259,13 @@ impl Guest {
     /// The ceiling is rounded up to whole pages. Instantiation copies the
     /// module's data into memory and may use up to `fuel`.
     pub fn new(module: &Module, ceiling: usize, fuel: u64) -> Result<Guest, WasmError> {
-        let (store, memory, instance, backing) = Self::instantiate(module, ceiling, fuel)?;
-        let exports = Exports::resolve(&instance, &store)?;
+        let inst = Self::instantiate(module, ceiling, fuel)?;
+        let exports = Exports::resolve(&inst.instance, &inst.store)?;
         Ok(Guest {
-            store,
-            memory,
+            store: inst.store,
+            memory: inst.memory,
             exports,
-            backing,
+            backing: inst.backing,
         })
     }
 
@@ -389,7 +413,7 @@ fn typed<P: WasmParams, R: WasmResults>(
 }
 
 /// Calls `func` with a fresh fuel budget of `fuel`.
-fn call<P: WasmParams, R: WasmResults>(
+pub(super) fn call<P: WasmParams, R: WasmResults>(
     store: &mut Store<StoreLimits>,
     func: TypedFunc<P, R>,
     params: P,
@@ -400,8 +424,20 @@ fn call<P: WasmParams, R: WasmResults>(
     func.call(store, params).map_err(Trap::from)
 }
 
+/// Calls `func`, whose type is only known now and which returns nothing, with a
+/// fresh fuel budget of `fuel`.
+pub(super) fn call_any(
+    store: &mut Store<StoreLimits>,
+    func: Func,
+    params: &[Val],
+    fuel: u64,
+) -> Result<(), Trap> {
+    store.set_fuel(fuel).map_err(|_| Trap::Other)?;
+    func.call(store, params, &mut []).map_err(Trap::from)
+}
+
 /// The page-aligned, zeroed allocation that backs a guest's memory.
-struct GuestMemory {
+pub(super) struct GuestMemory {
     ptr: NonNull<u8>,
     layout: Layout,
 }

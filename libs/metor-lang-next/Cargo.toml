@@ -1,0 +1,79 @@
+[package]
+name = "metor-lang-next"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+description = "The rewrite of metor-lang, which will replace it"
+
+[features]
+# Runs programs in an interpreter, to look for the compiler's own mistakes.
+verify = []
+# Compiles to machine code too. It needs LLVM 21, which `nix develop .#native` has.
+native = ["dep:ar_archive_writer", "dep:inkwell", "dep:metor-lang-std", "miette/fancy-no-backtrace"]
+# Makes shared libraries as well. `build.rs` compiles the matrix code of nox for this,
+# which takes a while.
+shared = ["native", "dep:libwild", "dep:object", "dep:tempfile"]
+
+[dependencies]
+ar_archive_writer = { version = "0.5.2", optional = true }
+inkwell = { version = "0.11", default-features = false, features = ["llvm21-1-prefer-dynamic", "target-aarch64", "target-arm", "target-x86"], optional = true }
+metor-lang-std = { workspace = true, optional = true }
+miette = { version = "7.2", default-features = false }
+object = { version = "0.37.3", default-features = false, features = ["read", "std"], optional = true }
+# Pinned exactly: ruff's parser crates do not promise API stability.
+ruff_python_ast = "=0.0.8"
+ruff_python_parser = "=0.0.8"
+ruff_text_size = "=0.0.8"
+salsa = { version = "0.29", default-features = false, features = ["inventory", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smallvec = "1"
+tempfile = { version = "3", optional = true }
+wasm-encoder = "0.256"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+stacker = "0.1.24"
+
+# On macOS, Apple's own linker does this.
+[target.'cfg(not(any(target_family = "wasm", target_os = "macos")))'.dependencies]
+libwild = { version = "0.11", default-features = false, optional = true }
+
+[dev-dependencies]
+libloading = "0.8"
+libm = "0.2.16"
+miette = { version = "7.2", features = ["fancy-no-backtrace"] }
+# What this has to match, until it replaces it.
+metor-lang = { path = "../metor-lang" }
+metor-lang-std = { workspace = true, features = ["matrix", "wasmi"] }
+nox = { workspace = true }
+tempfile = "3"
+wasmi = { version = "1.1", default-features = false, features = ["simd", "std"] }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "native"
+required-features = ["native"]
+
+[[test]]
+name = "objects"
+required-features = ["native"]
+
+[[test]]
+name = "rust"
+required-features = ["native"]
+
+[[test]]
+name = "shared"
+required-features = ["shared"]
+
+[[test]]
+name = "generated"
+required-features = ["verify"]
+
+[[test]]
+name = "generated_classes"
+required-features = ["verify"]

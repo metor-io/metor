@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::coordinator::MakeError;
 use crate::def::{DefCx, DefError};
-use crate::dl::{InstanceRings, PackError};
+use crate::dl::{InstanceRings, Pack, PackError};
 use crate::io::{DEFAULT_OPS, IoState};
 use crate::mirror::{Mirror, Mirrors, mirror_config};
 use crate::pack::def::{DefCxOwned, Instance, PackDef};
@@ -17,6 +17,7 @@ use crate::system::{PortDef, SystemDef};
 use super::abi::{Args, GuestRing, guest_usize};
 use super::guest::{Guest, Module, WasmError};
 use super::io::IoCopy;
+use super::lang::LangPack;
 use super::step::WasmStep;
 use super::{DEFAULT_FUEL, DEFAULT_MEMORY, DEFAULT_SETUP_FUEL};
 
@@ -61,13 +62,26 @@ impl core::fmt::Debug for WasmPack {
     }
 }
 
+impl Pack {
+    /// Opens a module, whether a Rust pack or one compiled from Python.
+    pub(crate) fn open_module(bytes: &[u8], limits: &Limits) -> Result<Pack, PackError> {
+        match LangPack::open(Module::compile(bytes)?, limits)? {
+            Ok(pack) => Ok(Pack::Lang(pack)),
+            Err(module) => WasmPack::from_module(module, limits).map(Pack::Wasm),
+        }
+    }
+}
+
 impl WasmPack {
     /// Compiles a module and reads its descriptor.
     ///
     /// The ABI version is checked first, in a scratch guest that then reads the
     /// descriptor. Setup runs with `DEFAULT_SETUP_FUEL`.
     pub fn open(bytes: &[u8], limits: &Limits) -> Result<WasmPack, PackError> {
-        let module = Module::compile(bytes)?;
+        Self::from_module(Module::compile(bytes)?, limits)
+    }
+
+    fn from_module(module: Module, limits: &Limits) -> Result<WasmPack, PackError> {
         let memory = limits.memory.unwrap_or(DEFAULT_MEMORY);
         let mut guest = Guest::open_checked(&module, memory, DEFAULT_SETUP_FUEL)?;
         let def = guest.descriptor()?;

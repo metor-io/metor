@@ -34,6 +34,15 @@ TEST_ADCS = f"""\
 export CARGO_TARGET_DIR={CACHE}/target-adcs
 cargo nextest run -p adcs-fsw3 --locked --no-fail-fast --profile ci-adcs"""
 
+# The Python dialect's machine code, its proofs, and random programs. They need LLVM, which only
+# the `native` shell has, and features the workspace tests leave off, so they get a target dir too.
+TEST_LANG = f"""\
+export CARGO_TARGET_DIR={CACHE}/target-lang
+cargo clippy -p metor-lang --features native,verify --all-targets --locked -- -D warnings
+cargo nextest run -p metor-lang --features native,verify --locked --no-fail-fast --profile ci-lang
+cargo nextest run -p metor-fsw-3 --features lang-native --test lang --test pack_dev \\
+  --locked --no-fail-fast --profile ci-lang-fsw"""
+
 # Applies .ci/terraform/ (this repository's project, `github` spec and webhook) to the server for
 # pushes to main, and plans it for other branches. It runs on metor-io/ci's deployer, whose
 # environment holds the admin token as TF_VAR_token and whose ServiceAccount may keep the state in
@@ -79,6 +88,16 @@ build = nix_job(
             TEST_ADCS,
             depends_on=["test"],
             junit=["src/target/nextest/ci-adcs/junit.xml"],
+        ),
+        cargo(
+            "test-lang",
+            TEST_LANG,
+            shell="native",
+            depends_on=["test-adcs"],
+            junit=[
+                "src/target/nextest/ci-lang/junit.xml",
+                "src/target/nextest/ci-lang-fsw/junit.xml",
+            ],
         ),
     ],
 )

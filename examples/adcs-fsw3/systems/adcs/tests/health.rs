@@ -39,7 +39,7 @@ fn feeder(
     if let Some(heads) = script.css.get() {
         let _ = css.write(&SunSensors {
             timestamp: now,
-            css: heads,
+            css: heads.into(),
         });
     }
     if let Some(b) = script.mag.get() {

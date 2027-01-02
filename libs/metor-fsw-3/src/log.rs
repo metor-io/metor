@@ -100,10 +100,23 @@ impl LogPort {
         }
     }
 
+    /// Counts `count` lines that were dropped before they got here.
+    #[cfg(feature = "host")]
+    pub(crate) fn lost(&mut self, count: u32) {
+        self.dropped = self.dropped.saturating_add(count);
+    }
+
+    /// Reports dropped lines, if there are any and there is space.
+    #[cfg(feature = "host")]
+    pub(crate) fn flush(&mut self, now: Timestamp) {
+        self.now = now;
+        self.report_dropped();
+    }
+
     /// Publishes one event.
     ///
     /// If the ring has no room, the event is counted as dropped.
-    fn emit(&mut self, event: LogEvent) {
+    pub(crate) fn emit(&mut self, event: LogEvent) {
         if self.output.write(&event).is_err() {
             self.dropped = self.dropped.saturating_add(1);
         }

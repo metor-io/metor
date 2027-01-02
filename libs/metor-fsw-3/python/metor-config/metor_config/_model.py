@@ -187,16 +187,19 @@ class Pack:
     ``id`` is the prefix of every system type in the pack. ``lib`` is the
     cdylib's file stem, and ``libs`` is the directory holding one library per
     platform triple. ``wasm`` says whether `metor pack dev` also built the
-    pack as a WebAssembly module.
+    pack as a WebAssembly module. ``native`` is false for a pack compiled from
+    Python without ``native = true``, which has only the module.
     """
 
     id: str
     lib: str
     libs: str
     wasm: bool = False
+    native: bool = True
 
     def to_json(self) -> dict[str, Any]:
-        return {"id": self.id, "lib": self.lib, "libs": str(self.libs)}
+        reference = {"id": self.id, "lib": self.lib, "libs": str(self.libs)}
+        return reference if self.native else {**reference, "kind": "wasm"}
 
 
 class System:

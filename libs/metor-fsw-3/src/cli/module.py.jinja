@@ -16,6 +16,7 @@ PACK = Pack(
     lib={{ lib | python_string }},
     libs=str(Path(__file__).resolve().parent / "_libs"),
 {% if wasm %}    wasm=True,
+{% endif %}{% if not native %}    native=False,
 {% endif %})
 {% for record in records %}{% include "record" %}{% endfor %}
 {%- for class in dataclasses %}
@@ -30,6 +31,16 @@ class {{ class.name }}:
 {% if field.doc %}    {{ field.doc | docstring(4) }}
 {% endif %}{% endfor %}
 {%- endfor %}
+{%- for state in states %}
+
+class {{ state.name }}:
+    def __init__(self, *
+        {%- for field in state.params %}, {{ field.name }}: {{ field.annotation }}{{ field.default }}{% endfor %}) -> None:
+        self._params: Mapping[str, object] = {
+            {%- for field in state.params %}{{ field.name | python_string }}: {% if field.mutable_default %}{{ field.mutable_default }} if {{ field.name }} is _UNSET else {{ field.name }}{% else %}{{ field.name }}{% endif %}{% if not loop.last %}, {% endif %}{% endfor -%}
+        }
+
+{% endfor %}
 {%- for system in systems %}
 
 class {{ system.name }}(System):
@@ -49,6 +60,7 @@ class {{ system.name }}(System):
 {% endif %}{% for attr in group.attrs %}        {{ attr.name }}: {{ attr.annotation }}
 {% endfor %}{% endfor %}
     def __init__(self
+        {%- if system.state %}, {{ system.state.name }}: {{ system.state.class }}{{ system.state.default }}, /{% endif %}
         {%- if system.inputs or system.params or system.caps or system.takes_inputs or system.takes_outputs %}, *{% endif %}
         {%- if system.takes_inputs %}, items: Sequence[Item] = (){% endif %}
         {%- if system.takes_outputs %}, records: Sequence[type[Record]] = (){% endif %}
@@ -59,6 +71,7 @@ class {{ system.name }}(System):
 {% endif %}        super().__init__({
             {%- for port in system.inputs %}{{ port.name | python_string }}: {{ port.name }}{% if not loop.last %}, {% endif %}{% endfor -%}
         }, {
+            {%- if system.state %}**{{ system.state.name }}._params{% if system.params %}, {% endif %}{% endif -%}
             {%- for field in system.params %}{{ field.name | python_string }}: {% if field.mutable_default %}{{ field.mutable_default }} if {{ field.name }} is _UNSET else {{ field.name }}{% else %}{{ field.name }}{% endif %}{% if not loop.last %}, {% endif %}{% endfor -%}
         }{% if system.takes_inputs %}, items=items{% endif %}{% if system.takes_outputs %}, records=records{% endif %}
         {%- if system.caps %}, grants={

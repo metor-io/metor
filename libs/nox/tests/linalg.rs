@@ -367,6 +367,43 @@ test_fixed_matmul_cases!(
     ]
 );
 
+/// nalgebra multiplies integers too, at a width where none overflow.
+#[test]
+fn matmul_integers_vs_nalgebra() {
+    let mut rng = Rng(0x1234_5678);
+    for (m, k, n) in [
+        (1, 1, 1),
+        (1, 5, 1),
+        (5, 1, 5),
+        (2, 3, 4),
+        (8, 4, 9),
+        (12, 12, 12),
+    ] {
+        let mut data =
+            |len| -> Vec<i32> { (0..len).map(|_| rng.next_u64() as i8 as i32).collect() };
+        let (a, b, v) = (data(m * k), data(k * n), data(k));
+        let na_a = na::DMatrix::from_row_slice(m, k, &a);
+        let na_v = na::DVector::from_column_slice(&v);
+        let product = &na_a * na::DMatrix::from_row_slice(k, n, &b);
+        let a = Array::<i32, Dyn>::from_shape_vec(smallvec![m, k], a).unwrap();
+        let b = Array::<i32, Dyn>::from_shape_vec(smallvec![k, n], b).unwrap();
+        let v = Array::<i32, Dyn>::from_shape_vec(smallvec![k], v).unwrap();
+        // nalgebra stores columns, so its transpose has our order.
+        assert_eq!(a.dot(&b).as_slice(), product.transpose().as_slice());
+        assert_eq!(a.dot(&v).as_slice(), (&na_a * &na_v).as_slice());
+        assert_eq!(v.dot(&v).as_slice(), [na_v.dot(&na_v)]);
+    }
+}
+
+#[test]
+fn dot_of_integers_wraps() {
+    let (a, b) = (array![100_i8, 100], array![1_i8, 1]);
+    assert_eq!(a.dot(&b), -56);
+    let m = Matrix::<i8, 2, 2>::from([[100, 100], [-128, -1]]);
+    assert_eq!(m.dot(&b).into_buf(), [-56, 127]);
+    assert_eq!(m.dot(&m).into_buf(), [[16, -84], [-128, 1]]);
+}
+
 #[test]
 fn matmul_dynamic_and_mixed_dims_vs_nalgebra() {
     let mut rng = Rng(0xcafe_babe);

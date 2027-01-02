@@ -1,0 +1,9 @@
+[project]
+name = "lang-pack"
+version = "0.1.0"
+description = "A pack written in Python, for the metor-fsw-3 tests"
+requires-python = ">=3.11"
+
+[tool.metor.pack]
+id = "lang"
+source = "src"

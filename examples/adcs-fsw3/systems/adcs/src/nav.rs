@@ -303,7 +303,7 @@ pub fn nav(
     let mag_eci = mag_field_eci(&mut state.mag_model, epoch, &gps_pos).normalize();
 
     state.mekf.omega = s.gyro_b;
-    let sun_b = sun_from_css(&s.css);
+    let sun_b = sun_from_css(&s.css.into_buf());
 
     match (state.sun_visible, sun_b.is_some()) {
         (Some(true), false) => {

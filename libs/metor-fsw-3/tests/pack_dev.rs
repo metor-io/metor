@@ -15,6 +15,7 @@ use metor_fsw_3::cli::ui::Ui;
 use metor_fsw_3::dl::{WASM_TRIPLE, cdylib_name, triple, wasm_name};
 
 const GOLDEN: &str = include_str!("golden/echo_pack.py");
+const LANG_GOLDEN: &str = include_str!("golden/lang_pack.py");
 
 #[test]
 fn test_golden_module_type_checks() {
@@ -27,7 +28,10 @@ fn test_golden_module_type_checks() {
         return;
     };
     let dir = tempfile::tempdir().expect("a temp dir");
-    std::fs::write(dir.path().join("echo_pack.py"), GOLDEN).expect("writes");
+    let goldens = [("echo_pack.py", GOLDEN), ("lang_pack.py", LANG_GOLDEN)];
+    for (name, golden) in goldens {
+        std::fs::write(dir.path().join(name), golden).expect("writes");
+    }
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("python/metor-config");
     std::fs::write(
         dir.path().join("pyrightconfig.json"),
@@ -40,7 +44,7 @@ fn test_golden_module_type_checks() {
 
     let output = Command::new(&pyright[0])
         .args(&pyright[1..])
-        .arg("echo_pack.py")
+        .args(goldens.map(|(name, _)| name))
         .current_dir(dir.path())
         .output()
         .expect("pyright runs");
