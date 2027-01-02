@@ -6,7 +6,7 @@ use inkwell::execution_engine::ExecutionEngine;
 use inkwell::targets::{CodeModel, RelocMode};
 use salsa::Database;
 
-use super::{Machine, NativeError, Result, build, llvm, optimize};
+use super::{Machine, NativeError, Result, build, externs, llvm, optimize};
 use crate::describe::describe;
 use crate::host::Entry;
 use crate::manifest::Manifest;
@@ -79,7 +79,7 @@ pub(crate) fn jit(
     db: &dyn Database,
     entries: &[Entry<'_>],
     with_optimizing: bool,
-    externs: &dyn Fn(&str) -> Option<usize>,
+    find: &dyn Fn(&str) -> Option<usize>,
 ) -> Result<Jit> {
     let level = match with_optimizing {
         true => OptimizationLevel::Default,
@@ -95,13 +95,9 @@ pub(crate) fn jit(
         optimize(&module, &target)?;
     }
     let engine = module.create_jit_execution_engine(level).map_err(llvm)?;
-    for function in module.get_functions() {
-        let name = function.get_name().to_string_lossy();
-        if function.count_basic_blocks() == 0 && !name.starts_with("llvm.") {
-            let address = externs(&name);
-            let address = address.ok_or_else(|| NativeError::Missing(name.into_owned()))?;
-            engine.add_global_mapping(&function, address);
-        }
+    for (name, function) in externs(&module) {
+        let address = find(&name).ok_or(NativeError::Missing(name))?;
+        engine.add_global_mapping(&function, address);
     }
     Ok(Jit {
         engine,

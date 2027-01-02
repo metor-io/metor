@@ -188,7 +188,7 @@ Each step is a change that can be reviewed by itself.
 7. **`with`, nodes, externs.** *Done when* every integration test passes.
 
    *Externs are built 2026-12-31, ahead of step 6.* See [Externs](externs.md).
-8. **LLVM**, then the REPL. The design is in [Machine code](llvm.md), and the JIT and object files are built 2027-01-01, and not reviewed yet.
+8. **LLVM**, then the REPL. The design is in [Machine code](llvm.md), and the JIT, object files and shared libraries are built, and not reviewed yet.
 9. **Switch over.** `metor-fsw-3` and the panel move to it.
 
 Nothing in the new crate comes from the old one by reference, and each step adds only the syntax and the parts of the manifest that it needs. Some files can be copied with few changes, after a review: `library.rs`, `link.rs`, `verify/memory.rs`, and the kernels.

@@ -9,7 +9,7 @@ use inkwell::targets::{
 };
 use salsa::Database;
 
-use super::{NativeError, Result, build, llvm, optimize};
+use super::{NativeError, Result, build, externs, llvm, optimize};
 use crate::describe::describe;
 use crate::host::Entry;
 use crate::manifest::Manifest;
@@ -78,7 +78,8 @@ impl Machine {
     }
 }
 
-/// An object file to link. What the source declares with `@extern` is not in it.
+/// Machine code in a file. In an object file, what the source declares with `@extern` is
+/// still to be linked.
 #[derive(Clone, Debug)]
 pub struct Object {
     /// ELF, or Mach-O for macOS.
@@ -86,10 +87,13 @@ pub struct Object {
     pub manifest: Manifest,
 }
 
+/// Makes an object file. One for a library has what [`build`] makes `with_lists`, and may
+/// only need what is in `metor-lang-std`.
 pub(crate) fn object(
     db: &dyn Database,
     entries: &[Entry<'_>],
     machine: &Machine,
+    is_library: bool,
 ) -> Result<Object> {
     // Firmware stays where it is linked. All else can be loaded anywhere.
     let reloc = match machine.triple.starts_with("thumb") {
@@ -98,7 +102,13 @@ pub(crate) fn object(
     };
     let target = machine.target(OptimizationLevel::Default, reloc, CodeModel::Default)?;
     let context = Context::create();
-    let module = build(db, &context, entries, &target, false)?;
+    let module = build(db, &context, entries, &target, is_library)?;
+    if is_library {
+        let mut names = externs(&module).map(|(name, _)| name);
+        if let Some(name) = names.find(|name| metor_lang_std::address(name).is_none()) {
+            return Err(NativeError::Missing(name));
+        }
+    }
     optimize(&module, &target)?;
     if !machine.triple.contains("darwin") {
         // So that the linker can leave out each that nothing calls.
@@ -114,5 +124,14 @@ pub(crate) fn object(
     Ok(Object {
         bytes: bytes.map_err(llvm)?.as_slice().to_vec(),
         manifest: describe(db, entries),
+    })
+}
+
+#[cfg(feature = "shared")]
+pub(crate) fn shared_library(db: &dyn Database, entries: &[Entry<'_>]) -> Result<Object> {
+    let object = object(db, entries, &Machine::host(), true)?;
+    Ok(Object {
+        bytes: super::shared::link(&object.bytes)?,
+        ..object
     })
 }

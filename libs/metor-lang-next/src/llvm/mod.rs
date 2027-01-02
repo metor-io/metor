@@ -13,6 +13,8 @@ mod emit;
 mod jit;
 mod number;
 mod object;
+#[cfg(feature = "shared")]
+mod shared;
 
 use std::collections::HashMap;
 
@@ -29,6 +31,8 @@ use salsa::Database;
 pub use self::jit::Jit;
 pub(crate) use self::jit::jit;
 pub(crate) use self::object::object;
+#[cfg(feature = "shared")]
+pub(crate) use self::object::shared_library;
 pub use self::object::{Machine, Object};
 use crate::Diagnostic;
 use crate::host::{Entry, Runs};
@@ -51,6 +55,8 @@ pub enum NativeError {
     Machine(String),
     /// LLVM refuses what the compiler made.
     Llvm(String),
+    /// The linker refuses it, or cannot run.
+    Linker(String),
 }
 
 impl std::fmt::Display for NativeError {
@@ -61,6 +67,7 @@ impl std::fmt::Display for NativeError {
             NativeError::Unused(name) => write!(f, "nothing that is exported uses `{name}`"),
             NativeError::Machine(triple) => write!(f, "this cannot compile for `{triple}`"),
             NativeError::Llvm(message) => write!(f, "LLVM: {message}"),
+            NativeError::Linker(message) => write!(f, "the linker: {message}"),
         }
     }
 }
@@ -142,6 +149,19 @@ fn build<'ctx>(
 }
 
 const CHECKED: &str = "only what is checked is compiled";
+
+/// The functions that a module calls and does not have, which the source declares with
+/// `@extern`.
+fn externs<'ctx>(module: &Module<'ctx>) -> impl Iterator<Item = (String, FunctionValue<'ctx>)> {
+    let missing = module
+        .get_functions()
+        .filter(|function| function.count_basic_blocks() == 0);
+    let named = missing.map(|function| {
+        let name = function.get_name().to_string_lossy().into_owned();
+        (name, function)
+    });
+    named.filter(|(name, _)| !name.starts_with("llvm."))
+}
 
 fn optimize(module: &Module<'_>, target: &TargetMachine) -> Result<()> {
     let options = PassBuilderOptions::create();

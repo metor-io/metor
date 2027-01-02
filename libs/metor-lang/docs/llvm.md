@@ -80,7 +80,7 @@ The original's has a log and a table of nox's functions as well. Neither is need
 
 ## Calling by a list
 
-Each export `f` has a second function, `f_call(context, out, args)`, where `args` is a list with the address of each argument. A host that only learns at run time what `f` takes can call that, through `Jit::call`. The tests and a REPL need it, and so will metor for packs. An object file leaves it out.
+Each export `f` has a second function, `f_call(context, out, args)`, where `args` is a list with the address of each argument. A host that only learns at run time what `f` takes can call that, through `Jit::call`. The tests and a REPL need it, and so does metor for packs. A shared library has it, and an object file leaves it out.
 
 ## Externs
 
@@ -147,15 +147,21 @@ It compiled sample modules for all three without clang. It still loaded `libstdc
 
 ## Linking
 
-An object file is enough for a Rust crate and for firmware, since cargo links those. It is not enough for a pack that metor loads, which is a shared library. The original runs `cc` for that, which would leave users needing a C toolchain, if not clang.
+An object file is enough for a Rust crate and for firmware, since cargo links those. It is not enough for a pack that metor loads, which is a shared library. `Compiler::shared_library` makes one for the machine that it runs on, behind the feature `shared`.
 
-| | For | Against |
-|---|---|---|
-| Ship LLVM's linker, `lld` | Makes an ordinary shared library | A bigger download, and a little C++ to call it. A Mac may need more than the linker |
-| Load the object file ourselves | No linker at all | Code of ours that patches addresses, for each machine and file format |
-| Keep `cc` | Nothing to build | What we want to be rid of |
+- **On Linux, `wild` links it.** It is a linker written in Rust, and we use it as a crate, `libwild`. So users need no C toolchain. It knows 64-bit ELF only, which is all that we need it for.
+- **On macOS, Apple's linker does**, through `cc`, since `wild` does not support macOS yet. It comes with Xcode's command line tools. This has not run on a Mac yet.
+- **LLVM's `lld` would do both**, but it is C++ that is not in LLVM's own libraries and has no C API.
 
-I lean to `lld`. A pack with Rust of its own needs cargo in any case, and so has a linker. This is to be decided when packs move over, after a trial.
+What is in such a library:
+
+- **Each export `f`, and `f_call`**, as a host that loads it only learns then what `f` takes.
+- **What it uses of `metor-lang-std`.** The `build.rs` of `metor-lang-next` compiles that to a static library, and it becomes a part of the compiler. The linker drops what a program does not use, and hides the rest, so two packs can have the same names. The example programs make a library of 19 KB.
+- **No other externs.** One that `metor-lang-std` does not have is an error.
+
+`metor-lang-std-static` is the crate that this compiles. It does without `std`, which would add about 0.3 MB to each library, mostly to print a backtrace. So it has a panic handler, and an allocator that calls `aligned_alloc`. Only matrices too large for the stack need that.
+
+A release can have this library in its package for each platform, so that only work in this repository compiles it. Cargo's artifact dependencies would do that without a `build.rs`, once they are stable.
 
 ## Order
 
@@ -163,7 +169,9 @@ I lean to `lld`. A pack with Rust of its own needs cargo in any case, and so has
 2. **Values in memory, calls, the stack check, and externs**, with the whole suite in the harness. *Built 2027-01-01.*
 3. **Object files**, for x86-64, aarch64, and ARM. Then the Rust module that `host.md` describes. *Built 2027-01-01.*
 4. **A static LLVM for releases.**
-5. **Packs**: how to link them, and `detumble_call`.
+5. **Shared libraries**, each with `detumble_call`. *Built 2027-01-02, for Linux. macOS is not tried.*
+6. **Packs** in `metor-fsw-3`, which load them.
+7. **`metor-lang run`, and executables.**
 
 The old crate's native code goes when `metor-fsw-3` moves over.
 

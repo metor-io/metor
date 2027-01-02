@@ -1,6 +1,6 @@
 # The host boundary
 
-Status, 2027-01-01: agreed, and built in `metor-lang-next`, apart from `detumble_call` for packs.
+Status, 2027-01-02: agreed, and built in `metor-lang-next`.
 
 A host is any program that runs a compiled module. There are two: metor (`metor-fsw-3`), and the panel, on its branch. A third kind is planned: a Rust crate that links compiled functions into itself, some day as firmware for a Cortex-M. This is about how a host calls a function, and what it is told about it.
 
@@ -160,7 +160,7 @@ Nothing above stands in the way. The functions do not allocate, have no global s
 
 wasmi can call a function whose type it learns from the module. So for WASM, metor and the panel need nothing more, and metor keeps its table of how each type is passed.
 
-**Machine code is the exception.** When metor loads a native pack, Rust has no way to call a C function that it did not know when it was built. The original has `f.invoke(context, out, args)` for that, which takes a list of addresses. I would bring it back in step 8 as `detumble_call`, only in packs, so firmware does not carry it.
+**Machine code is the exception.** When metor loads a native pack, Rust has no way to call a C function that it did not know when it was built. The original has `f.invoke(context, out, args)` for that, which takes a list of addresses. A shared library has it as `detumble_call`, and an object file does not, so firmware does not carry it.
 
 ### What a host can pass and get
 
@@ -301,7 +301,7 @@ The exported functions are there already. `detumble_defaults`, and the `_init` o
 
 - **Logs** come with step 6, and **nodes** with step 7. What a node remembers is one more address, after the others.
 - **`metor.fsw`** moves over later. `Frame` is a protocol there and no base class, so each frame writes its own `timestamp` field, and metor checks that it is there.
-- **`detumble_call`** comes with packs, in step 8.
+- **`detumble_call`** is in a shared library, and not in an object file.
 - **`Compiler::returned`**, which gives the type of an expression, comes when the panel moves over. The panel needs only the type's name, to write it in the source, since the manifest has the rest.
 
 ## Decided

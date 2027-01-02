@@ -69,7 +69,7 @@ test:
 # The Python dialect's machine code, which CI also checks. Needs `nix develop .#native`.
 test-lang:
   cargo test -p metor-lang --features native,verify --no-fail-fast
-  cargo test -p metor-lang-next --features native,verify --no-fail-fast
+  cargo test -p metor-lang-next --features shared,verify --no-fail-fast
   cargo test -p metor-lang-example --features native
   cargo test -p metor-fsw-3 --features lang-native --test lang --test pack_dev --no-fail-fast
 

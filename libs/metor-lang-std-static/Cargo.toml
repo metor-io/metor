@@ -1,0 +1,21 @@
+[package]
+name = "metor-lang-std-static"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+description = "metor-lang-std as a static library, for programs that no Rust crate links"
+
+# The `build.rs` of metor-lang-next compiles this, so that a shared library has all it needs.
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+metor-lang-std = { workspace = true, features = ["matrix"] }
+
+[lints]
+workspace = true
