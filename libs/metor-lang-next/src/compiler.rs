@@ -194,17 +194,21 @@ impl Compiler {
     }
 
     /// Compiles the same to a shared library for the machine that this runs on, which a host
-    /// can load. It has all it needs of `metor-lang-std`, and no other externs. For each
-    /// export `NAME` it has `NAME_call` too, which takes what [`Jit::call`](crate::Jit::call)
-    /// does.
+    /// can load. It has all it needs of `metor-lang-std`, and of `libraries`, which are static.
+    /// The host has to have any other extern. For each export `NAME` it has `NAME_call` too,
+    /// which takes what [`Jit::call`](crate::Jit::call) does.
     ///
     /// # Errors
     ///
-    /// Returns what [`check`](Self::check) does, if that is not empty, or what is missing.
+    /// Returns what [`check`](Self::check) does, if that is not empty, or what the
+    /// linker says.
     #[cfg(feature = "shared")]
-    pub fn shared_library(&self) -> Result<crate::Object, crate::NativeError> {
+    pub fn shared_library(
+        &self,
+        libraries: &[&std::path::Path],
+    ) -> Result<crate::Object, crate::NativeError> {
         let exported = self.exported().map_err(crate::NativeError::Source)?;
-        deep(|| crate::llvm::shared_library(&self.db, &exported))
+        deep(|| crate::llvm::shared_library(&self.db, &exported, libraries))
     }
 
     /// Writes a Rust module that calls an [`Object`](crate::Object) of this. Each of

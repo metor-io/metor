@@ -157,7 +157,18 @@ What is in such a library:
 
 - **Each export `f`, and `f_call`**, as a host that loads it only learns then what `f` takes.
 - **What it uses of `metor-lang-std`.** The `build.rs` of `metor-lang-next` compiles that to a static library, and it becomes a part of the compiler. The linker drops what a program does not use, and hides the rest, so two packs can have the same names. The example programs make a library of 19 KB.
-- **No other externs.** One that `metor-lang-std` does not have is an error.
+- **Rust of its own, if it needs any.** `shared_library` takes static libraries, in which the linker looks too. Those can use `std`. A crate that depends on `metor-lang-std` needs its feature `matrix` for this, or there would be two of some functions, which the linker refuses.
+- **Any other extern is for the host.** `Object::externs` lists them, so that a tool can warn of one that it does not know. If the host does not have one, the library does not load, and the loader names it.
+
+`metor_log` is such an extern. A program in Rust does not show its functions to a library, so a host has to ask for that in its own `build.rs`. Cargo does not let a dependency do it:
+
+```rust
+for name in ["metor_log", "metor_log_enabled"] {
+    println!("cargo::rustc-link-arg-bins=-Wl,--export-dynamic-symbol={name}");
+}
+```
+
+With `-rdynamic` instead, it would show all that it has, and grow by about 1 MB. On macOS the flag should be `-Wl,-exported_symbol,_NAME`, which is not tried.
 
 `metor-lang-std-static` is the crate that this compiles. It does without `std`, which would add about 0.3 MB to each library, mostly to print a backtrace. So it has a panic handler, and an allocator that calls `aligned_alloc`. Only matrices too large for the stack need that.
 

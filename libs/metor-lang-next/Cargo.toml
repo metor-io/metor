@@ -12,14 +12,16 @@ description = "The rewrite of metor-lang, which will replace it"
 verify = []
 # Compiles to machine code too. It needs LLVM 21, which `nix develop .#native` has.
 native = ["dep:ar_archive_writer", "dep:inkwell", "dep:metor-lang-std", "miette/fancy-no-backtrace"]
-# Makes shared libraries as well. It compiles the matrix code of nox, which takes a while.
-shared = ["native", "dep:libwild", "dep:tempfile", "metor-lang-std/matrix"]
+# Makes shared libraries as well. `build.rs` compiles the matrix code of nox for this,
+# which takes a while.
+shared = ["native", "dep:libwild", "dep:object", "dep:tempfile"]
 
 [dependencies]
 ar_archive_writer = { version = "0.5.2", optional = true }
 inkwell = { version = "0.11", default-features = false, features = ["llvm21-1-prefer-dynamic", "target-aarch64", "target-arm", "target-x86"], optional = true }
 metor-lang-std = { workspace = true, optional = true }
 miette = { version = "7.2", default-features = false }
+object = { version = "0.37.3", default-features = false, features = ["read", "std"], optional = true }
 # Pinned exactly: ruff's parser crates do not promise API stability.
 ruff_python_ast = "=0.0.8"
 ruff_python_parser = "=0.0.8"

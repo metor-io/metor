@@ -94,7 +94,7 @@ def warn(text: ref[_Line], /, *, at: Location = caller()) -> None: ...
 - **`debug`, `info`, `warn`, and `error`** are the levels, which are 10, 20, 30, and 40, as in Python.
 - **`caller()`** is where the call is that uses it as a default, as `#file` and `#line` are in Swift. It is a `Location`, with the name of the module and the line. It is not only for logs. A function that logs for others passes theirs on, as in `def check(x: f64, *, at: Location = caller())` and `log.warn("..", at=at)`.
 - **An f-string has room for 256 bytes**, which the second version says. Text in quotes takes the first, and is not copied.
-- **A host in Rust that runs WASM** calls `add_log_to_linker` in `metor-lang-std` with two closures: one says which levels it wants, and one gets each line. A program that is machine code links to a `metor_log` of its own.
+- **A host in Rust that runs WASM** calls `add_log_to_linker` in `metor-lang-std` with two closures: one says which levels it wants, and one gets each line. One that runs machine code has a `metor_log` of its own, and [shows it](llvm.md#linking) to a library that it loads.
 
 **The text is made before the host can drop the line.** A `log.debug(f"..")` costs the same if nobody wants it. `log.enabled(level)` asks the host first.
 

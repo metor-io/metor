@@ -35,6 +35,14 @@ fn panic(_: &PanicInfo<'_>) -> ! {
     abort()
 }
 
-/// The precompiled `core` and `alloc` name this, to unwind. We abort instead.
-#[unsafe(no_mangle)]
-extern "C" fn rust_eh_personality() {}
+// The precompiled `core` and `alloc` name `rust_eh_personality`, to unwind. We abort
+// instead. This is weak, so that one in a Rust library that has `std` goes before it.
+#[cfg(target_vendor = "apple")]
+core::arch::global_asm!(
+    ".globl _rust_eh_personality",
+    ".weak_definition _rust_eh_personality",
+    "_rust_eh_personality:",
+    "ret",
+);
+#[cfg(not(target_vendor = "apple"))]
+core::arch::global_asm!(".weak rust_eh_personality", "rust_eh_personality:", "ret");

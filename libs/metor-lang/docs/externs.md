@@ -139,7 +139,7 @@ The last column gives our module to the browser itself, which can come later. Th
 | Who | How |
 |---|---|
 | A Rust program that embeds `metor-lang`, firmware included | Provides the function, as it does ours |
-| A pack as machine code | The linker finds it, from step 8 on |
+| A pack as machine code | `shared_library` takes it as a static library |
 | A pack as WASM | Not possible |
 
 The original can do the last one, with `[tool.metor.pack.libraries]`. metor itself is already built, so it cannot have a pack's own function in it, and it should not run one outside the sandbox. Only tests use this today.

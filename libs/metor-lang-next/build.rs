@@ -34,7 +34,15 @@ fn main() {
         "`metor-lang-std` has to compile"
     );
     let library = folder
-        .join(target)
+        .join(&target)
         .join("release/libmetor_lang_std_static.a");
     println!("cargo::rustc-env=METOR_LANG_STD={}", library.display());
+    // For the test that is a host, as any host of these libraries has to do.
+    let flag = match target.contains("apple") {
+        true => "-Wl,-exported_symbol,_",
+        false => "-Wl,--export-dynamic-symbol=",
+    };
+    for name in ["metor_log", "metor_log_enabled"] {
+        println!("cargo::rustc-link-arg-tests={flag}{name}");
+    }
 }
